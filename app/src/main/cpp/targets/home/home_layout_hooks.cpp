@@ -162,8 +162,12 @@ void hc_shortcutmenu_0_entry();
 void* hc_shortcutmenu_original = nullptr;
 void hc_shareapk_0_entry();
 void* hc_shareapk_original = nullptr;
+void hc_shareapkclick_0_entry();
+void* hc_shareapkclick_original = nullptr;
 void hc_freeformshortcut_0_entry();
 void* hc_freeformshortcut_original = nullptr;
+void hc_freeformshortcutclick_0_entry();
+void* hc_freeformshortcutclick_original = nullptr;
 void* hc_recentshaptic_originals[7]{};
 void hc_recentshaptic_0_entry();void hc_recentshaptic_1_entry();void hc_recentshaptic_2_entry();
 void hc_recentshaptic_3_entry();void hc_recentshaptic_4_entry();void hc_recentshaptic_5_entry();void hc_recentshaptic_6_entry();
@@ -560,7 +564,9 @@ constexpr size_t kRecentsHapticSlotBase = kShortcutManagementSlot + 1;
 constexpr size_t kShortcutMenuSlot = kRecentsHapticSlotBase + 7;
 constexpr size_t kShareApkSlot = kShortcutMenuSlot + 1;
 constexpr size_t kFreeformShortcutSlot = kShareApkSlot + 1;
-constexpr size_t kSlotCount = kFreeformShortcutSlot + 1;
+constexpr size_t kShareApkClickSlot = kFreeformShortcutSlot + 1;
+constexpr size_t kFreeformShortcutClickSlot = kShareApkClickSlot + 1;
+constexpr size_t kSlotCount = kFreeformShortcutClickSlot + 1;
 using Slot = nhk::InlineSlot<kPatchWords>;
 using Words = nhk::SlotWords<kPatchWords>;
 /* The companion slot's payload, declared here because `Words` only exists from this line down. */
@@ -575,13 +581,16 @@ std::atomic_bool g_shortcut_menu_requested{false}, g_shortcut_menu_ready{false};
 std::atomic_uint64_t g_shortcut_menu_hits{0}, g_shortcut_menu_applied{0};
 home_layout::BindingRetry g_shortcut_menu_retry;
 std::atomic_bool g_share_apk_requested{false}, g_share_apk_ready{false};
+std::atomic_bool g_share_apk_click_ready{false};
 std::atomic_uintptr_t g_share_apk_return{0};
 std::atomic_bool g_share_apk_applied{false};
 home_layout::BindingRetry g_share_apk_retry;
+home_layout::BindingRetry g_share_apk_click_retry;
 std::atomic_bool g_freeform_shortcut_requested{false}, g_freeform_shortcut_ready{false};
 std::atomic_uintptr_t g_freeform_shortcut_resume{0};
 std::atomic_bool g_freeform_shortcut_applied{false};
 home_layout::BindingRetry g_freeform_shortcut_retry;
+home_layout::BindingRetry g_freeform_shortcut_click_retry;
 std::shared_ptr<const home_layout::haptic::Plan> g_recents_haptic_routing;
 std::atomic_uint g_recents_haptic_bind_failure{0};
 std::atomic_uint g_shortcuts_bind_failure{0};
@@ -1491,7 +1500,9 @@ struct RuntimeFeatures {
     std::optional<home_layout::features::shortcuts::Plan> shortcuts;
     std::optional<uint32_t> shortcut_menu;
     std::optional<home_layout::features::shortcut_actions::ShareApk> share_apk;
+    std::optional<uint32_t> share_apk_click;
     std::optional<home_layout::features::shortcut_actions::Freeform> freeform_shortcut;
+    std::optional<uint32_t> freeform_shortcut_click;
     std::optional<home_layout::haptic::Plan> recents_haptic;
     std::optional<home_layout::features::drawer::Plan> drawer;
     std::optional<home_layout::features::prestart::Plan> prestart;
@@ -1601,7 +1612,9 @@ const char* diagnostic_feature(size_t slot) {
     if(slot==kShortcutManagementSlot)return "桌面快捷方式管理";
     if (slot == kShortcutMenuSlot) return "桌面快捷菜单数量";
     if (slot == kShareApkSlot) return "长按分享应用";
+    if (slot == kShareApkClickSlot) return "长按分享应用点击";
     if (slot == kFreeformShortcutSlot) return "长按小窗模式";
+    if (slot == kFreeformShortcutClickSlot) return "长按小窗模式点击";
     if(slot>=kRecentsHapticSlotBase&&slot<kRecentsHapticSlotBase+7)return "最近任务卡片滑动振动";
     if(slot>=kFolderPreviewReturnSlotBase&&slot<kFolderPreviewReturnSlotBase+3)return "大文件夹预览归位动画";
     return "用途未知的原生挂钩";
@@ -1812,7 +1825,11 @@ bool ensure_runtime_features() {
     found.shortcuts=home_layout::features::shortcuts::resolve(*code);
     found.shortcut_menu = home_layout::features::shortcut_menu::resolve(*code);
     found.share_apk = home_layout::features::shortcut_actions::resolve_share_apk(*code);
+    if (found.share_apk)
+        found.share_apk_click = home_layout::features::shortcut_actions::resolve_share_apk_click(*code);
     found.freeform_shortcut = home_layout::features::shortcut_actions::resolve_freeform(*code);
+    if (found.freeform_shortcut)
+        found.freeform_shortcut_click = home_layout::features::shortcut_actions::resolve_freeform_click(*code);
     found.recents_haptic=home_layout::haptic::resolve(*code);
     found.prestart=home_layout::features::prestart::resolve(*code);
     const char* recent_failure=nullptr;
@@ -4969,13 +4986,50 @@ void maintain_shortcut_menu(uint64_t now, bool verify_mapping = false) {
     }
 }
 
+bool maintain_shortcut_click(size_t index, bool requested, std::optional<uint32_t> site,
+                             void* replacement, void** original, bool verify_mapping,
+                             home_layout::BindingRetry& retry, uint64_t now) {
+    auto& slot = g_slots[index];
+    const bool pending = nhk::slot_has_pending(slot);
+    if (!requested && !pending) return false;
+    if (!slot.address) {
+        if (!site || !retry.due(now)) return false;
+        Slot bound;
+        if (!bind_dart_target(*site, bound.address, bound.source, bound.original_words)) return false;
+        bound.replacement = replacement;
+        bound.original = original;
+        slot = bound;
+        retry.reset();
+    }
+    const std::vector<size_t> order{index};
+    Words words{};
+    if (bank_live(order) && (!verify_mapping
+            || (stable_read(slot, words) && words == slot.patch_words))) return true;
+    if (!pending && !retry.due(now)) return false;
+    if (nhk::ensure_slots_live(g_slots, slot_host(), order) && bank_live(order)) {
+        retry.reset();
+        __android_log_print(ANDROID_LOG_INFO, kTag, "%s installed", diagnostic_feature(index));
+        return true;
+    }
+    return false;
+}
+
 void maintain_share_apk(uint64_t now, bool verify_mapping = false) {
     static const std::vector<size_t> order{kShareApkSlot};
     auto &slot = g_slots[kShareApkSlot];
     if (nhk::home_safe_mode::decision().blocked) {
         g_share_apk_ready.store(false, std::memory_order_release);
+        g_share_apk_click_ready.store(false, std::memory_order_release);
         return;
     }
+    const auto maintain_click = [&] {
+        const bool ready = maintain_shortcut_click(kShareApkClickSlot,
+            g_share_apk_ready.load(std::memory_order_acquire) && g_share_apk_requested.load(std::memory_order_acquire),
+            g_runtime_features.share_apk_click, reinterpret_cast<void*>(hc_shareapkclick_0_entry),
+            &hc_shareapkclick_original, verify_mapping, g_share_apk_click_retry, now);
+        g_share_apk_click_ready.store(ready, std::memory_order_release);
+    };
+    maintain_click();
     if (g_share_apk_ready.load(std::memory_order_acquire)) {
         Words words{};
         if (bank_live(order) && (!verify_mapping
@@ -5004,6 +5058,7 @@ void maintain_share_apk(uint64_t now, bool verify_mapping = false) {
         g_share_apk_ready.store(true, std::memory_order_release);
         g_share_apk_retry.reset();
         __android_log_print(ANDROID_LOG_INFO, kTag, "share APK menu installation verified");
+        maintain_click();
     }
 }
 
@@ -5014,6 +5069,14 @@ void maintain_freeform_shortcut(uint64_t now, bool verify_mapping) {
         g_freeform_shortcut_ready.store(false, std::memory_order_release);
         return;
     }
+    const auto maintain_click = [&] {
+        maintain_shortcut_click(kFreeformShortcutClickSlot,
+            g_freeform_shortcut_ready.load(std::memory_order_acquire)
+                && g_freeform_shortcut_requested.load(std::memory_order_acquire),
+            g_runtime_features.freeform_shortcut_click, reinterpret_cast<void*>(hc_freeformshortcutclick_0_entry),
+            &hc_freeformshortcutclick_original, verify_mapping, g_freeform_shortcut_click_retry, now);
+    };
+    maintain_click();
     if (g_freeform_shortcut_ready.load(std::memory_order_acquire)) {
         Words words{};
         if (bank_live(order) && (!verify_mapping
@@ -5029,8 +5092,8 @@ void maintain_freeform_shortcut(uint64_t now, bool verify_mapping) {
         uintptr_t resume = 0;
         nhk::CodeSource return_source;
         Words return_words;
-        if (bind_dart_target(plan.device_result, bound.address, bound.source, bound.original_words)
-            && bind_dart_target(plan.continue_checks, resume, return_source, return_words)) {
+        if (bind_dart_target(plan.device_reject, bound.address, bound.source, bound.original_words)
+            && bind_dart_target(plan.continue_after_device, resume, return_source, return_words)) {
             bound.replacement = reinterpret_cast<void*>(hc_freeformshortcut_0_entry);
             bound.original = &hc_freeformshortcut_original;
             g_freeform_shortcut_resume.store(resume, std::memory_order_release);
@@ -5042,6 +5105,7 @@ void maintain_freeform_shortcut(uint64_t now, bool verify_mapping) {
         g_freeform_shortcut_ready.store(true, std::memory_order_release);
         g_freeform_shortcut_retry.reset();
         __android_log_print(ANDROID_LOG_INFO, kTag, "freeform shortcut installation verified");
+        maintain_click();
     }
 }
 
@@ -5764,7 +5828,8 @@ void *worker(void *) {
     // or write obligation. Retry known cleanup using the existing attempt path.
     for (size_t index = 0; index < g_slots.size(); ++index) {
         if (index == kBackGestureSlot || index == kBackWindowSlot || index == kShortcutMenuSlot
-                || index == kShareApkSlot || index == kFreeformShortcutSlot) continue;
+                || index == kShareApkSlot || index == kFreeformShortcutSlot
+                || index == kShareApkClickSlot || index == kFreeformShortcutClickSlot) continue;
         auto &slot = g_slots[index];
         if (nhk::slot_has_pending(slot) && !nhk::settle_slot_pending(slot, slot_host())) {
             __android_log_print(ANDROID_LOG_WARN, kTag,
@@ -6626,6 +6691,8 @@ void *worker(void *) {
                 "layout hook bank unhealthy; stopped overriding");
             if (!shortcut_requested && !nhk::slot_has_pending(g_slots[kShortcutMenuSlot])
                 && !nhk::slot_has_pending(g_slots[kShareApkSlot])
+                && !nhk::slot_has_pending(g_slots[kShareApkClickSlot])
+                && !nhk::slot_has_pending(g_slots[kFreeformShortcutClickSlot])
                 && !nhk::slot_has_pending(g_slots[kFreeformShortcutSlot]))
                 return attempt_finished();
             layout_bank_failed = true;
@@ -7118,6 +7185,7 @@ extern "C" void hc_shortcuts_body(home_layout::recent_render::Registers* saved,u
 extern "C" void hc_shareapk_body(home_layout::recent_render::Registers* saved, unsigned) {
     if (!saved) return;
     bool enabled = g_share_apk_ready.load(std::memory_order_acquire)
+        && g_share_apk_click_ready.load(std::memory_order_acquire)
         && g_share_apk_requested.load(std::memory_order_acquire);
 #ifdef HYPERCEILER_HYOS_BACKEND
     enabled = enabled && hyos_control::feature_enabled(hyos_control::kShareApk);
@@ -7126,6 +7194,25 @@ extern "C" void hc_shareapk_body(home_layout::recent_render::Registers* saved, u
             reinterpret_cast<uintptr_t>(hc_shareapk_original),
             g_share_apk_return.load(std::memory_order_acquire)))
         g_share_apk_applied.store(true, std::memory_order_relaxed);
+}
+
+extern "C" void hc_shareapkclick_body(home_layout::recent_render::Registers* saved, unsigned) {
+    saved->branch = reinterpret_cast<uintptr_t>(hc_shareapkclick_original);
+    if (!g_share_apk_ready.load(std::memory_order_acquire)
+        || !g_share_apk_click_ready.load(std::memory_order_acquire)
+        || !g_share_apk_requested.load(std::memory_order_acquire)) return;
+#ifdef HYPERCEILER_HYOS_BACKEND
+    if (!hyos_control::feature_enabled(hyos_control::kShareApk)) return;
+#endif
+    if (home_layout::features::shortcut_actions::apply_share_apk_click(*saved,
+            [](uintptr_t address, auto& value) {
+                return nhk::safe_read(address, std::as_writable_bytes(std::span(&value, 1)));
+            })) {
+        __android_log_print(ANDROID_LOG_INFO, kTag, "share APK click outcome=using_package");
+        return;
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag, "share APK click outcome=%s",
+        home_layout::features::shortcut_actions::share_apk_click_result(*saved));
 }
 
 extern "C" void hc_freeformshortcut_body(home_layout::recent_render::Registers* saved, unsigned) {
@@ -7139,6 +7226,17 @@ extern "C" void hc_freeformshortcut_body(home_layout::recent_render::Registers* 
             reinterpret_cast<uintptr_t>(hc_freeformshortcut_original),
             g_freeform_shortcut_resume.load(std::memory_order_acquire)))
         g_freeform_shortcut_applied.store(true, std::memory_order_relaxed);
+}
+
+extern "C" void hc_freeformshortcutclick_body(home_layout::recent_render::Registers* saved, unsigned) {
+    saved->branch = reinterpret_cast<uintptr_t>(hc_freeformshortcutclick_original);
+    if (!g_freeform_shortcut_ready.load(std::memory_order_acquire)
+        || !g_freeform_shortcut_requested.load(std::memory_order_acquire)) return;
+#ifdef HYPERCEILER_HYOS_BACKEND
+    if (!hyos_control::feature_enabled(hyos_control::kFreeformShortcut)) return;
+#endif
+    __android_log_print(ANDROID_LOG_INFO, kTag, "freeform shortcut click outcome=%s",
+        home_layout::features::shortcut_actions::freeform_click_result(*saved));
 }
 
 extern "C" void hc_shortcutmenu_body(home_layout::recent_render::Registers* saved, unsigned) {
@@ -7728,18 +7826,26 @@ bool adopt_layout_state() {
     g_freeform_shortcut_ready.store(false, std::memory_order_release);
     g_freeform_shortcut_applied.store(false, std::memory_order_relaxed);
     g_freeform_shortcut_retry.reset();
+    g_freeform_shortcut_click_retry.reset();
     if (!g_slots[kFreeformShortcutSlot].backend_owned && !nhk::slot_has_pending(g_slots[kFreeformShortcutSlot])) {
         hc_freeformshortcut_original = nullptr;
         g_freeform_shortcut_resume.store(0, std::memory_order_release);
     }
+    if (!g_slots[kFreeformShortcutClickSlot].backend_owned
+        && !nhk::slot_has_pending(g_slots[kFreeformShortcutClickSlot]))
+        hc_freeformshortcutclick_original = nullptr;
     g_share_apk_requested.store(false, std::memory_order_release);
     g_share_apk_ready.store(false, std::memory_order_release);
+    g_share_apk_click_ready.store(false, std::memory_order_release);
     g_share_apk_applied.store(false, std::memory_order_relaxed);
     g_share_apk_retry.reset();
+    g_share_apk_click_retry.reset();
     if (!g_slots[kShareApkSlot].backend_owned && !nhk::slot_has_pending(g_slots[kShareApkSlot])) {
         hc_shareapk_original = nullptr;
         g_share_apk_return.store(0, std::memory_order_release);
     }
+    if (!g_slots[kShareApkClickSlot].backend_owned && !nhk::slot_has_pending(g_slots[kShareApkClickSlot]))
+        hc_shareapkclick_original = nullptr;
     if (!g_slots[kShortcutMenuSlot].backend_owned && !nhk::slot_has_pending(g_slots[kShortcutMenuSlot])) {
         hc_shortcutmenu_original = nullptr;
     }
@@ -7778,7 +7884,8 @@ bool adopt_layout_state() {
     for (size_t index = 0; index < g_slots.size(); ++index) {
         auto &slot = g_slots[index];
         if ((index == kBackGestureSlot || index == kBackWindowSlot || index == kShortcutMenuSlot
-                || index == kShareApkSlot || index == kFreeformShortcutSlot)
+                || index == kShareApkSlot || index == kFreeformShortcutSlot
+                || index == kShareApkClickSlot || index == kFreeformShortcutClickSlot)
                 && (slot.backend_owned || nhk::slot_has_pending(slot))) continue;
         slot = Slot{};
     }
